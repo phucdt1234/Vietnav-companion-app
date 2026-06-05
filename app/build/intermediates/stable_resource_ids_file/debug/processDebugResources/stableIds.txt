@@ -1,0 +1,3 @@
+com.yvii.vietnav:style/AppTheme = 0x7f030000
+com.yvii.vietnav:string/app_name = 0x7f020000
+com.yvii.vietnav:mipmap/ic_launcher = 0x7f010000

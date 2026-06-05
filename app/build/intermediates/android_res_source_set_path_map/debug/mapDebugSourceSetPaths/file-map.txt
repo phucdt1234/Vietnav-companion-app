@@ -1,0 +1,7 @@
+com.yvii.vietnav.app-pngs-0 D:\miband\navigationapp\android-companion\app\build\generated\res\pngs\debug
+com.yvii.vietnav.app-updated_navigation_xml-1 D:\miband\navigationapp\android-companion\app\build\generated\updated_navigation_xml\debug
+com.yvii.vietnav.app-packageDebugResources-2 D:\miband\navigationapp\android-companion\app\build\intermediates\incremental\debug\packageDebugResources\merged.dir
+com.yvii.vietnav.app-packageDebugResources-3 D:\miband\navigationapp\android-companion\app\build\intermediates\incremental\debug\packageDebugResources\stripped.dir
+com.yvii.vietnav.app-debug-4 D:\miband\navigationapp\android-companion\app\build\intermediates\merged_res\debug\mergeDebugResources
+com.yvii.vietnav.app-debug-5 D:\miband\navigationapp\android-companion\app\src\debug\res
+com.yvii.vietnav.app-main-6 D:\miband\navigationapp\android-companion\app\src\main\res

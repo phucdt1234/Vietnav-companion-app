@@ -1,0 +1,43 @@
+{
+    "logs": [
+        {
+            "outputFile": "com.yvii.vietnav.app-mergeDebugResources-1:/values/values.xml",
+            "map": [
+                {
+                    "source": "D:\\miband\\navigationapp\\android-companion\\app\\src\\main\\res\\values\\styles.xml",
+                    "from": {
+                        "startLines": "1",
+                        "startColumns": "4",
+                        "startOffsets": "16",
+                        "endColumns": "85",
+                        "endOffsets": "97"
+                    },
+                    "to": {
+                        "startLines": "3",
+                        "startColumns": "4",
+                        "startOffsets": "110",
+                        "endColumns": "84",
+                        "endOffsets": "190"
+                    }
+                },
+                {
+                    "source": "D:\\miband\\navigationapp\\android-companion\\app\\src\\main\\res\\values\\strings.xml",
+                    "from": {
+                        "startLines": "1",
+                        "startColumns": "4",
+                        "startOffsets": "16",
+                        "endColumns": "54",
+                        "endOffsets": "66"
+                    },
+                    "to": {
+                        "startLines": "2",
+                        "startColumns": "4",
+                        "startOffsets": "55",
+                        "endColumns": "54",
+                        "endOffsets": "105"
+                    }
+                }
+            ]
+        }
+    ]
+}

@@ -1,0 +1,43 @@
+apply plugin: "com.android.application"
+
+android {
+    namespace "com.yvii.vietnav"
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "com.yvii.vietnav"
+        minSdk 23
+        targetSdk 35
+        versionCode 6
+        versionName "1.0.5"
+    }
+
+    signingConfigs {
+        debug {
+            storeFile file("../keystore/keystore.jks")
+            storePassword "xmswearable"
+            keyAlias "xmswearable"
+            keyPassword "xmswearable"
+        }
+        release {
+            storeFile file("../keystore/keystore.jks")
+            storePassword "xmswearable"
+            keyAlias "xmswearable"
+            keyPassword "xmswearable"
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+}
+
+dependencies {
+    implementation fileTree(dir: "libs", include: ["*.jar", "*.aar"])
+}
