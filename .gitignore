@@ -1,0 +1,12 @@
+build/
+.gradle/
+local.properties
+*.apk
+*.aab
+.idea/
+captures/
+image-1-*.png
+.DS_Store
+app/build/
+graphify-out/
+*.hprof

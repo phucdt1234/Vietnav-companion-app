@@ -5,14 +5,18 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
-import com.yvii.vietnav.CompanionSettings
 import com.xiaomi.xms.wearable.Wearable
 import com.xiaomi.xms.wearable.auth.Permission
 import com.xiaomi.xms.wearable.message.MessageApi
 import com.xiaomi.xms.wearable.message.OnMessageReceivedListener
 import com.xiaomi.xms.wearable.node.Node
 import com.xiaomi.xms.wearable.node.NodeApi
+import com.xiaomi.xms.wearable.service.ServiceApi
+import com.yvii.vietnav.CompanionSettings
+import com.yvii.vietnav.NavSourceController
+import java.lang.ref.WeakReference
 import java.nio.charset.StandardCharsets
 
 class XmsWearableMessenger(
@@ -20,53 +24,60 @@ class XmsWearableMessenger(
     private val status: (String) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
-
-    /*
-     * Xiaomi Wearable SDK transport, not raw BLE GATT.
-     *
-     * NodeApi lists and launches the paired Vela device/app through Mi Fitness.
-     * MessageApi sends small byte payloads over Xiaomi's interconnect channel.
-     * AuthApi requests device-manager permission required by some Xiaomi firmware
-     * before a third-party companion can launch the wearable quick app.
-     */
     private val nodeApi: NodeApi = Wearable.getNodeApi(appContext)
     private val messageApi: MessageApi = Wearable.getMessageApi(appContext)
     private val authApi = Wearable.getAuthApi(appContext)
-    private val handler = Handler(Looper.getMainLooper())
+    private val serviceApi: ServiceApi = Wearable.getServiceApi(appContext)
 
-    private var currentNode: Node? = null
-    private var handshaked = false
-    private var lastHandshakeAt = 0L
+    var onConfigChanged: ((String) -> Unit)? = null
 
-    private val incomingListener = OnMessageReceivedListener { nodeId, message ->
-        val text = String(message, StandardCharsets.UTF_8)
-        Log.d(TAG, "RX from $nodeId: $text")
-        if (text.contains("\"tag\":\"$HANDSHAKE_TAG\"") || text.contains("\"tag\": \"$HANDSHAKE_TAG\"")) {
-            handshaked = true
-            lastHandshakeAt = System.currentTimeMillis()
-            report("Handshake OK: $nodeId")
-            val count = Regex("\"count\"\\s*:\\s*(\\d+)").find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-            if (count < 3) {
-                sendRaw("{\"tag\":\"$HANDSHAKE_TAG\",\"count\":${count + 1},\"version\":$PHONE_VERSION_CODE}")
-            }
-            return@OnMessageReceivedListener
+    init {
+        synchronized(stateLock) {
+            instances.removeAll { it.get() == null }
+            instances.add(WeakReference(this))
         }
-        if (text.contains("\"tag\":\"$CONFIG_TAG\"") || text.contains("\"tag\": \"$CONFIG_TAG\"")) {
-            val mode = Regex("\"refreshMode\"\\s*:\\s*\"([^\"]+)\"").find(text)?.groupValues?.getOrNull(1)
-            if (!mode.isNullOrBlank()) {
-                val saved = CompanionSettings.setRefreshMode(appContext, mode)
-                report("Config OK: refresh=$saved")
-            }
-            return@OnMessageReceivedListener
-        }
-        report("RX: $text")
     }
 
     fun refreshNodes() {
+        synchronized(stateLock) {
+            sharedNode = null
+            registeredNodeId = null
+            handshaked = false
+            lastHandshakeAt = 0L
+            lastHandshakeSentAt = 0L
+            lastLaunchAt = 0L
+            nextConnectAllowedAt = 0L
+            consecutiveSendFailures = 0
+        }
         report("Xiaomi apps: ${installedXiaomiApps()}")
         connectNode(
+            bypassBackoff = true,
             onSuccess = { node ->
                 report("Connected: ${node.name} / ${node.id}")
+                if (hasPending()) {
+                    scheduleFlush(0L)
+                }
+            },
+            onFailure = { error ->
+                report(error)
+            }
+        )
+    }
+
+    fun ensureConnectedIfNeeded() {
+        val current = synchronized(stateLock) { sharedNode }
+        if (current != null) {
+            registerIncoming(current)
+            report("Connected: ${current.name} / ${current.id}")
+            return
+        }
+        connectNode(
+            bypassBackoff = false,
+            onSuccess = { node ->
+                report("Connected: ${node.name} / ${node.id}")
+                if (hasPending()) {
+                    scheduleFlush(0L)
+                }
             },
             onFailure = { error ->
                 report(error)
@@ -90,10 +101,17 @@ class XmsWearableMessenger(
 
     fun diagnose() {
         report("Package=${appContext.packageName}; Xiaomi apps=${installedXiaomiApps()}")
+        serviceApi.serviceApiLevel
+            .addOnSuccessListener { level ->
+                report("XMS service API level: $level")
+            }
+            .addOnFailureListener { error ->
+                report("XMS service unavailable: ${error.message}")
+            }
         nodeApi.connectedNodes
             .addOnSuccessListener { nodes ->
                 if (nodes.isEmpty()) {
-                    report("Diagnosis: SDK OK but node list empty. Mi Fitness may not expose Band 10 to this third-party package/signature.")
+                    report("Diagnosis: SDK OK but node list empty. Mi Fitness may not expose this band to this third-party package/signature.")
                 } else {
                     report("Diagnosis nodes: ${nodes.joinToString { "${it.name}/${it.id}" }}")
                 }
@@ -105,6 +123,7 @@ class XmsWearableMessenger(
 
     fun requestWearablePermission() {
         connectNode(
+            bypassBackoff = true,
             onSuccess = { node ->
                 authApi.checkPermissions(node.id, arrayOf(Permission.DEVICE_MANAGER))
                     .addOnSuccessListener { results ->
@@ -130,8 +149,10 @@ class XmsWearableMessenger(
 
     fun launchWearApp() {
         connectNode(
+            bypassBackoff = true,
             onSuccess = { node ->
                 registerIncoming(node)
+                lastLaunchAt = SystemClock.elapsedRealtime()
                 launchPath(node, "/pages/index") {
                     launchPath(node, "/home") {
                         report("Launch failed on both paths")
@@ -144,6 +165,7 @@ class XmsWearableMessenger(
 
     fun checkInstallState() {
         connectNode(
+            bypassBackoff = true,
             onSuccess = { node ->
                 nodeApi.isWearAppInstalled(node.id)
                     .addOnSuccessListener { installed ->
@@ -157,56 +179,227 @@ class XmsWearableMessenger(
         )
     }
 
-    fun sendNavigation(payload: String) {
-        val safePayload = payload.take(MAX_PAYLOAD_CHARS)
-        ensureReady(
-            onReady = {
-                // First packet warms the interconnect channel. Vela replies with
-                // __hs__, then both sides can exchange compact nav payloads.
-                if (!handshaked || System.currentTimeMillis() - lastHandshakeAt > HANDSHAKE_TTL_MS) {
-                    sendRaw("{\"tag\":\"$HANDSHAKE_TAG\",\"count\":0,\"version\":$PHONE_VERSION_CODE}")
-                    handler.postDelayed({ sendRaw(safePayload) }, 350)
-                } else {
-                    sendRaw(safePayload)
-                }
-            },
-            onFailure = { report(it) }
-        )
+    fun sendConfig(cfgJson: String) {
+        val msg = "{\"tag\":\"$CONFIG_TAG\",\"cfg\":$cfgJson}"
+        synchronized(stateLock) {
+            pendingConfigPayload = msg
+        }
+        val current = synchronized(stateLock) { sharedNode }
+        if (current != null) {
+            registerIncoming(current)
+            scheduleFlush(0L)
+        } else {
+            connectNode(
+                bypassBackoff = false,
+                onSuccess = { node ->
+                    registerIncoming(node)
+                    scheduleFlush(0L)
+                },
+                onFailure = { report(it) }
+            )
+        }
     }
 
-    private fun ensureReady(onReady: () -> Unit, onFailure: (String) -> Unit) {
-        connectNode(
-            onSuccess = { node ->
-                registerIncoming(node)
+    fun sendNavigation(payload: String, allowLaunch: Boolean = true) {
+        val safe = safePayload(payload)
+        synchronized(stateLock) {
+            pendingNavPayload = safe
+            pendingNavRetried = false
+            pendingSpeedPayload = null
+        }
+        val current = synchronized(stateLock) { sharedNode }
+        if (current != null) {
+            registerIncoming(current)
+            maybeLaunchAndHandshake(current, allowLaunch = allowLaunch)
+            scheduleFlush(0L)
+        } else {
+            connectNode(
+                bypassBackoff = false,
+                onSuccess = { node ->
+                    registerIncoming(node)
+                    maybeLaunchAndHandshake(node, allowLaunch = allowLaunch)
+                    scheduleFlush(0L)
+                },
+                onFailure = { report(it) }
+            )
+        }
+    }
+
+    fun sendSpeed(speedKmh: Int?, limitKmh: Int = -1, cam: String? = null) {
+        val validSpeed = speedKmh != null && speedKmh >= 0
+        if (!validSpeed && limitKmh <= 0 && cam == null) return
+        val sb = StringBuilder("{\"tag\":\"$SPEED_TAG\"")
+        if (validSpeed) sb.append(",\"speed\":\"").append(speedKmh).append('"')
+        if (limitKmh > 0) sb.append(",\"limit\":\"").append(limitKmh).append('"')
+        if (cam != null) sb.append(",\"cam\":\"").append(cam).append('"')
+        sb.append('}')
+        val payload = sb.toString()
+        synchronized(stateLock) {
+            if (pendingNavPayload != null) return
+            pendingSpeedPayload = payload
+        }
+        val current = synchronized(stateLock) { sharedNode }
+        if (current != null) {
+            registerIncoming(current)
+            scheduleFlush(0L)
+        } else {
+            connectNode(
+                bypassBackoff = false,
+                onSuccess = { node ->
+                    registerIncoming(node)
+                    scheduleFlush(0L)
+                },
+                onFailure = { report(it) }
+            )
+        }
+    }
+
+    private fun maybeLaunchAndHandshake(node: Node, allowLaunch: Boolean) {
+        val nowMono = SystemClock.elapsedRealtime()
+        if (allowLaunch) {
+            val shouldLaunch = synchronized(stateLock) {
+                val stale = lastLaunchAt == 0L || nowMono - lastLaunchAt > LAUNCH_TTL_MS
+                if (!handshaked && stale) {
+                    lastLaunchAt = nowMono
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldLaunch) {
                 launchPath(node, "/pages/index") {
                     report("Launch failed, send anyway")
                 }
-                onReady()
-            },
-            onFailure = onFailure
-        )
+            }
+        }
+        val nowWall = System.currentTimeMillis()
+        synchronized(stateLock) {
+            val needsHs = !handshaked || nowWall - lastHandshakeAt > HANDSHAKE_TTL_MS
+            val cooledDown = lastHandshakeSentAt == 0L || nowMono - lastHandshakeSentAt >= HANDSHAKE_RETRY_COOLDOWN_MS
+            if (needsHs && cooledDown) {
+                lastHandshakeSentAt = nowMono
+                pendingHandshakePayload = "{\"tag\":\"$HANDSHAKE_TAG\",\"count\":0,\"version\":$PHONE_VERSION_CODE}"
+            }
+        }
     }
 
-    private fun connectNode(onSuccess: (Node) -> Unit, onFailure: (String) -> Unit) {
-        currentNode?.let {
-            onSuccess(it)
+    private fun safePayload(payload: String): String {
+        if (payload.toByteArray(StandardCharsets.UTF_8).size <= MAX_PAYLOAD_BYTES) {
+            return payload
+        }
+        val trimmed = payload.trim()
+        if (trimmed.startsWith("{")) {
+            try {
+                val obj = org.json.JSONObject(trimmed)
+                var street = obj.optString("street", "")
+                while (street.isNotEmpty() && obj.toString().toByteArray(StandardCharsets.UTF_8).size > MAX_PAYLOAD_BYTES) {
+                    street = if (street.length > 2) street.dropLast(2) else ""
+                    if (street.isEmpty()) {
+                        obj.remove("street")
+                    } else {
+                        obj.put("street", street)
+                    }
+                }
+                val compact = obj.toString()
+                if (compact.toByteArray(StandardCharsets.UTF_8).size <= MAX_PAYLOAD_BYTES) {
+                    return compact
+                }
+            } catch (_: org.json.JSONException) {
+            }
+        }
+        return payload.take(160)
+    }
+
+    private fun connectNode(
+        onSuccess: (Node) -> Unit,
+        onFailure: (String) -> Unit,
+        bypassBackoff: Boolean = false
+    ) {
+        val existing = synchronized(stateLock) { sharedNode }
+        if (existing != null) {
+            onSuccess(existing)
             return
         }
 
+        val action: Int = synchronized(stateLock) {
+            val now = SystemClock.elapsedRealtime()
+            if (!bypassBackoff && !connecting && now < nextConnectAllowedAt) {
+                return@synchronized CONNECT_BACKOFF
+            }
+            if (connectWaiters.size < MAX_CONNECT_WAITERS) {
+                connectWaiters.add(onSuccess to onFailure)
+            }
+            if (connecting) {
+                CONNECT_JOINED
+            } else {
+                connecting = true
+                CONNECT_STARTED
+            }
+        }
+
+        when (action) {
+            CONNECT_BACKOFF -> onFailure("Reconnect backoff active")
+            CONNECT_JOINED -> return
+            else -> {
+                serviceApi.serviceApiLevel
+                    .addOnSuccessListener { level ->
+                        connectNodeAfterService(level, NODE_RETRY_COUNT)
+                    }
+                    .addOnFailureListener { error ->
+                        finishConnectFailure("XMS service unavailable: ${error.message}. Open Mi Fitness once, then Refresh.")
+                    }
+            }
+        }
+    }
+
+    private fun connectNodeAfterService(serviceLevel: Int, attemptsLeft: Int) {
         nodeApi.connectedNodes
             .addOnSuccessListener { nodes ->
                 val node = nodes.firstOrNull()
                 if (node == null) {
-                    onFailure("No node. Installed Xiaomi apps: ${installedXiaomiApps()}. Open Mi Fitness, sync Band 10, then Refresh.")
+                    if (attemptsLeft > 1) {
+                        report("No node yet. XMS service=$serviceLevel, retry ${NODE_RETRY_COUNT - attemptsLeft + 1}/$NODE_RETRY_COUNT...")
+                        mainHandler.postDelayed({
+                            connectNodeAfterService(serviceLevel, attemptsLeft - 1)
+                        }, NODE_RETRY_DELAY_MS)
+                        return@addOnSuccessListener
+                    }
+                    finishConnectFailure("No node. XMS service=$serviceLevel OK, but Mi Fitness returned 0 devices. Open Mi Fitness > Device, sync Band 9/10, keep it foreground until sync finishes, then return here.")
                     return@addOnSuccessListener
                 }
-                currentNode = node
+                val waiters: List<Pair<(Node) -> Unit, (String) -> Unit>>
+                synchronized(stateLock) {
+                    sharedNode = node
+                    connecting = false
+                    nextConnectAllowedAt = 0L
+                    consecutiveSendFailures = 0
+                    waiters = connectWaiters.toList()
+                    connectWaiters.clear()
+                }
                 registerIncoming(node)
-                onSuccess(node)
+                for (waiter in waiters) {
+                    waiter.first(node)
+                }
+                if (hasPending()) {
+                    scheduleFlush(0L)
+                }
             }
             .addOnFailureListener { error ->
-                onFailure("Get nodes failed: ${error.message}")
+                finishConnectFailure("Get nodes failed: ${error.message}")
             }
+    }
+
+    private fun finishConnectFailure(error: String) {
+        val waiters: List<Pair<(Node) -> Unit, (String) -> Unit>>
+        synchronized(stateLock) {
+            connecting = false
+            nextConnectAllowedAt = SystemClock.elapsedRealtime() + CONNECT_BACKOFF_MS
+            waiters = connectWaiters.toList()
+            connectWaiters.clear()
+        }
+        for (waiter in waiters) {
+            waiter.second(error)
+        }
     }
 
     private fun installedXiaomiApps(): String {
@@ -225,9 +418,12 @@ class XmsWearableMessenger(
     }
 
     private fun registerIncoming(node: Node) {
-        // addListener subscribes to bytes sent by @system.interconnect on Vela.
-        // Listener is per node id; duplicate registration is harmless on SDK 1.4.
-        messageApi.addListener(node.id, incomingListener)
+        synchronized(stateLock) {
+            if (registeredNodeId == node.id) return
+            registeredNodeId = node.id
+            activeMessenger = this
+        }
+        messageApi.addListener(node.id, sharedIncomingListener)
             .addOnSuccessListener {
                 Log.d(TAG, "Listener registered: ${node.id}")
             }
@@ -236,13 +432,15 @@ class XmsWearableMessenger(
                 if (msg.contains("registered", ignoreCase = true)) {
                     Log.d(TAG, "Listener already registered")
                 } else {
+                    synchronized(stateLock) {
+                        if (registeredNodeId == node.id) registeredNodeId = null
+                    }
                     Log.w(TAG, "Register listener failed: $msg", error)
                 }
             }
     }
 
     private fun launchPath(node: Node, path: String, onFailure: () -> Unit) {
-        // launchWearApp asks the Xiaomi host app to open the quick app page on band.
         nodeApi.launchWearApp(node.id, path)
             .addOnSuccessListener {
                 report("Launch OK: $path")
@@ -253,24 +451,223 @@ class XmsWearableMessenger(
             }
     }
 
-    private fun sendRaw(message: String) {
-        val node = currentNode
-        if (node == null) {
-            report("No cached node")
+    private fun enqueueHandshake(message: String) {
+        synchronized(stateLock) {
+            pendingHandshakePayload = message
+        }
+        scheduleFlush(0L)
+    }
+
+    private fun scheduleFlush(delayMs: Long) {
+        val delay = delayMs.coerceAtLeast(0L)
+        val targetAt = SystemClock.elapsedRealtime() + delay
+        val tokenToPost: Long
+        synchronized(stateLock) {
+            if (flushScheduled && scheduledFlushAt <= targetAt + 15L) {
+                return
+            }
+            flushScheduled = true
+            scheduledFlushAt = targetAt
+            tokenToPost = ++flushPostToken
+        }
+        mainHandler.postDelayed({ flushNext(tokenToPost) }, delay)
+    }
+
+    private fun flushNext(postToken: Long) {
+        var dispatchNode: Node? = null
+        var dispatchMsg: String? = null
+        var dispatchToken = 0L
+        var dispatchKind = 0
+        var dispatchRetried = false
+        var retryDelayMs = -1L
+        var reconnectNeeded = false
+
+        synchronized(stateLock) {
+            if (postToken != flushPostToken) {
+                return
+            }
+            flushScheduled = false
+            scheduledFlushAt = 0L
+            val now = SystemClock.elapsedRealtime()
+            if (sendInFlight) {
+                val elapsed = now - inFlightStartedAt
+                if (elapsed < IN_FLIGHT_TIMEOUT_MS) {
+                    retryDelayMs = (IN_FLIGHT_TIMEOUT_MS - elapsed) + 60L
+                    return@synchronized
+                }
+                sendInFlight = false
+                inFlightToken++
+                lastSendFailedAt = now
+                consecutiveSendFailures++
+                if (inFlightKind == KIND_NAV && !inFlightRetried && pendingNavPayload == null && inFlightPayload != null) {
+                    pendingNavPayload = inFlightPayload
+                    pendingNavRetried = true
+                }
+                if (consecutiveSendFailures >= 3) {
+                    sharedNode = null
+                    registeredNodeId = null
+                    handshaked = false
+                    lastHandshakeAt = 0L
+                }
+            }
+
+            val node = sharedNode
+            if (node == null) {
+                pendingSpeedPayload = null
+                reconnectNeeded = pendingConfigPayload != null || pendingNavPayload != null || pendingHandshakePayload != null
+                return@synchronized
+            }
+
+            val sinceLast = now - lastTxCompletedAt
+            if (lastTxCompletedAt > 0L && sinceLast < MIN_TX_GAP_MS) {
+                retryDelayMs = MIN_TX_GAP_MS - sinceLast
+                return@synchronized
+            }
+
+            var kind = 0
+            var retried = false
+            val nextPayload = when {
+                pendingConfigPayload != null -> {
+                    kind = KIND_CFG
+                    val p = pendingConfigPayload!!
+                    pendingConfigPayload = null
+                    p
+                }
+                pendingNavPayload != null -> {
+                    kind = KIND_NAV
+                    retried = pendingNavRetried
+                    pendingNavRetried = false
+                    val p = pendingNavPayload!!
+                    pendingNavPayload = null
+                    p
+                }
+                pendingHandshakePayload != null -> {
+                    kind = KIND_HS
+                    val p = pendingHandshakePayload!!
+                    pendingHandshakePayload = null
+                    p
+                }
+                pendingSpeedPayload != null -> {
+                    kind = KIND_SPEED
+                    val p = pendingSpeedPayload!!
+                    pendingSpeedPayload = null
+                    p
+                }
+                else -> null
+            }
+
+            if (nextPayload != null) {
+                sendInFlight = true
+                inFlightStartedAt = now
+                dispatchToken = ++inFlightToken
+                inFlightKind = kind
+                inFlightRetried = retried
+                inFlightPayload = nextPayload
+                dispatchNode = node
+                dispatchMsg = nextPayload
+                dispatchKind = kind
+                dispatchRetried = retried
+            }
+        }
+
+        if (reconnectNeeded) {
+            connectNode(
+                bypassBackoff = false,
+                onSuccess = { connected ->
+                    registerIncoming(connected)
+                    if (hasPending()) {
+                        scheduleFlush(0L)
+                    }
+                },
+                onFailure = { report(it) }
+            )
             return
         }
-        // sendMessage serializes UTF-8 bytes onto the Xiaomi interconnect bridge.
-        // Keep payload tiny because watch-side quick apps have limited receive
-        // buffers and navigation updates are frequent.
+
+        if (retryDelayMs >= 0L) {
+            scheduleFlush(retryDelayMs)
+            return
+        }
+
+        val node = dispatchNode ?: return
+        val message = dispatchMsg ?: return
+        scheduleFlush(IN_FLIGHT_TIMEOUT_MS + 80L)
+        sendRaw(node, message, dispatchToken, dispatchKind, dispatchRetried)
+    }
+
+    private fun sendRaw(node: Node, message: String, token: Long, kind: Int, retried: Boolean) {
         messageApi.sendMessage(node.id, message.toByteArray(StandardCharsets.UTF_8))
             .addOnSuccessListener {
+                val hasMore: Boolean
+                synchronized(stateLock) {
+                    if (token != inFlightToken) return@addOnSuccessListener
+                    sendInFlight = false
+                    inFlightPayload = null
+                    consecutiveSendFailures = 0
+                    lastTxCompletedAt = SystemClock.elapsedRealtime()
+                    if (handshaked) {
+                        lastHandshakeAt = System.currentTimeMillis()
+                    }
+                    hasMore = hasPendingLocked()
+                }
                 report("Sent: $message")
+                if (hasMore) {
+                    scheduleFlush(MIN_TX_GAP_MS)
+                }
             }
             .addOnFailureListener { error ->
+                val msg = error.message.orEmpty()
+                val hardDisconnect = msg.contains("not connect", ignoreCase = true) ||
+                    msg.contains("disconnect", ignoreCase = true) ||
+                    msg.contains("no node", ignoreCase = true) ||
+                    msg.contains("dead", ignoreCase = true) ||
+                    msg.contains("offline", ignoreCase = true)
+                var shouldReconnect = false
+                var retryDelay = -1L
+                synchronized(stateLock) {
+                    if (token != inFlightToken) return@addOnFailureListener
+                    sendInFlight = false
+                    inFlightPayload = null
+                    val now = SystemClock.elapsedRealtime()
+                    lastTxCompletedAt = now
+                    lastSendFailedAt = now
+                    consecutiveSendFailures++
+                    if (kind == KIND_NAV && !retried && pendingNavPayload == null) {
+                        pendingNavPayload = message
+                        pendingNavRetried = true
+                    }
+                    if (hardDisconnect || consecutiveSendFailures >= 3) {
+                        sharedNode = null
+                        registeredNodeId = null
+                        handshaked = false
+                        lastHandshakeAt = 0L
+                        shouldReconnect = hasPendingLocked()
+                    } else if (hasPendingLocked()) {
+                        retryDelay = 450L * consecutiveSendFailures
+                    }
+                }
                 report("Send failed: ${error.message}")
-                currentNode = null
-                handshaked = false
+                if (shouldReconnect) {
+                    mainHandler.postDelayed({
+                        connectNode(
+                            bypassBackoff = false,
+                            onSuccess = { connected ->
+                                registerIncoming(connected)
+                                if (hasPending()) {
+                                    scheduleFlush(0L)
+                                }
+                            },
+                            onFailure = { report(it) }
+                        )
+                    }, RECONNECT_DELAY_MS)
+                } else if (retryDelay >= 0L) {
+                    scheduleFlush(retryDelay)
+                }
             }
+    }
+
+    private fun hasPending(): Boolean {
+        return synchronized(stateLock) { hasPendingLocked() }
     }
 
     private fun report(message: String) {
@@ -278,13 +675,73 @@ class XmsWearableMessenger(
         Log.d(TAG, message)
     }
 
+    private fun handleIncoming(nodeId: String, message: ByteArray) {
+        val text = String(message, StandardCharsets.UTF_8)
+        Log.d(TAG, "RX from $nodeId: $text")
+        if (text.contains("\"tag\":\"$HANDSHAKE_TAG\"") || text.contains("\"tag\": \"$HANDSHAKE_TAG\"")) {
+            synchronized(stateLock) {
+                handshaked = true
+                handshakeSeq++
+                lastHandshakeAt = System.currentTimeMillis()
+                lastHandshakeSentAt = SystemClock.elapsedRealtime()
+            }
+            report("Handshake OK: $nodeId")
+            val count = Regex("\"count\"\\s*:\\s*(\\d+)").find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            if (count == 0) {
+                enqueueHandshake("{\"tag\":\"$HANDSHAKE_TAG\",\"count\":1,\"version\":$PHONE_VERSION_CODE}")
+            }
+            return
+        }
+        if (text.contains("\"tag\":\"$CONFIG_TAG\"") || text.contains("\"tag\": \"$CONFIG_TAG\"")) {
+            val outerText = Regex("\\{.*\\}").find(text)?.value
+            if (!outerText.isNullOrBlank()) {
+                try {
+                    val outer = org.json.JSONObject(outerText)
+                    val isBandInit = outer.optBoolean("init", false)
+                    val cfg = outer.optJSONObject("cfg") ?: outer
+                    if (isBandInit) {
+                        cfg.remove("navSource")
+                    }
+                    CompanionSettings.applyConfig(appContext, cfg)
+                    NavSourceController.syncServices(appContext, startWazeIfInstalled = true)
+                    if (isBandInit) {
+                        sendConfig(CompanionSettings.configJson(appContext).toString())
+                    }
+                    report("Config OK từ band")
+                    notifyConfigChanged(cfg.toString())
+                } catch (e: org.json.JSONException) {
+                    report("Config parse fail: ${e.message}")
+                }
+            }
+            return
+        }
+        report("RX: $text")
+    }
+
     companion object {
         private const val TAG = "XmsWearableMessenger"
         private const val HANDSHAKE_TAG = "__hs__"
         private const val CONFIG_TAG = "__cfg__"
+        private const val SPEED_TAG = "__speed__"
         private const val PHONE_VERSION_CODE = 3
-        private const val HANDSHAKE_TTL_MS = 10_000L
-        private const val MAX_PAYLOAD_CHARS = 120
+        private const val HANDSHAKE_TTL_MS = 120_000L
+        private const val HANDSHAKE_RETRY_COOLDOWN_MS = 15_000L
+        private const val LAUNCH_TTL_MS = 60_000L
+        private const val MIN_TX_GAP_MS = 220L
+        private const val IN_FLIGHT_TIMEOUT_MS = 2_500L
+        private const val MAX_PAYLOAD_BYTES = 240
+        private const val NODE_RETRY_COUNT = 4
+        private const val NODE_RETRY_DELAY_MS = 1_000L
+        private const val CONNECT_BACKOFF_MS = 2_500L
+        private const val RECONNECT_DELAY_MS = 800L
+        private const val MAX_CONNECT_WAITERS = 4
+        private const val CONNECT_STARTED = 1
+        private const val CONNECT_JOINED = 2
+        private const val CONNECT_BACKOFF = 3
+        private const val KIND_CFG = 1
+        private const val KIND_NAV = 2
+        private const val KIND_HS = 3
+        private const val KIND_SPEED = 4
         private val XIAOMI_HEALTH_PACKAGES = listOf(
             "com.xiaomi.wearable",
             "com.mi.health",
@@ -292,5 +749,64 @@ class XmsWearableMessenger(
             "com.huami.watch.hmwatchmanager",
             "com.xiaomi.wearable.debug"
         )
+
+        private val stateLock = Any()
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val instances = mutableListOf<WeakReference<XmsWearableMessenger>>()
+        private val connectWaiters = mutableListOf<Pair<(Node) -> Unit, (String) -> Unit>>()
+
+        @Volatile private var activeMessenger: XmsWearableMessenger? = null
+        @Volatile private var sharedNode: Node? = null
+        @Volatile private var registeredNodeId: String? = null
+        @Volatile private var connecting = false
+        @Volatile private var nextConnectAllowedAt = 0L
+        @Volatile private var handshaked = false
+        @Volatile private var lastHandshakeAt = 0L
+        @Volatile private var lastHandshakeSentAt = 0L
+        @Volatile private var lastLaunchAt = 0L
+        @Volatile var lastSendFailedAt = 0L
+            private set
+        @Volatile var handshakeSeq = 0L
+            private set
+        @Volatile private var sendInFlight = false
+        @Volatile private var inFlightStartedAt = 0L
+        @Volatile private var inFlightToken = 0L
+        @Volatile private var inFlightKind = 0
+        @Volatile private var inFlightRetried = false
+        @Volatile private var inFlightPayload: String? = null
+        @Volatile private var consecutiveSendFailures = 0
+        @Volatile private var lastTxCompletedAt = 0L
+        @Volatile private var pendingHandshakePayload: String? = null
+        @Volatile private var pendingConfigPayload: String? = null
+        @Volatile private var pendingNavPayload: String? = null
+        @Volatile private var pendingNavRetried = false
+        @Volatile private var pendingSpeedPayload: String? = null
+        @Volatile private var flushScheduled = false
+        @Volatile private var scheduledFlushAt = 0L
+        @Volatile private var flushPostToken = 0L
+
+        private val sharedIncomingListener = OnMessageReceivedListener { nodeId, message ->
+            val target = synchronized(stateLock) {
+                activeMessenger ?: instances.firstNotNullOfOrNull { it.get() }
+            }
+            target?.handleIncoming(nodeId, message)
+        }
+
+        private fun hasPendingLocked(): Boolean {
+            return pendingHandshakePayload != null ||
+                pendingConfigPayload != null ||
+                pendingNavPayload != null ||
+                pendingSpeedPayload != null
+        }
+
+        private fun notifyConfigChanged(cfgJson: String) {
+            val callbacks = synchronized(stateLock) {
+                instances.removeAll { it.get() == null }
+                instances.mapNotNull { it.get()?.onConfigChanged }
+            }
+            for (cb in callbacks) {
+                cb(cfgJson)
+            }
+        }
     }
 }

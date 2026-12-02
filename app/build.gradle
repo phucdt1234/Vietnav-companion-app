@@ -8,8 +8,8 @@ android {
         applicationId "com.yvii.vietnav"
         minSdk 23
         targetSdk 35
-        versionCode 6
-        versionName "1.0.5"
+        versionCode 27
+        versionName "1.0.25"
     }
 
     signingConfigs {
@@ -40,4 +40,5 @@ android {
 
 dependencies {
     implementation fileTree(dir: "libs", include: ["*.jar", "*.aar"])
+    implementation "com.google.android.gms:play-services-location:21.3.0"
 }
