@@ -35,7 +35,8 @@ object NavigationFormatter {
         val distance: String,
         val street: String,
         val eta: String,
-        val hasNavSignal: Boolean
+        val hasNavSignal: Boolean,
+        val directionFromText: Boolean = true
     )
 
     fun parseNotificationFields(
@@ -100,7 +101,8 @@ object NavigationFormatter {
             distance = distance,
             street = street,
             eta = eta,
-            hasNavSignal = true
+            hasNavSignal = true,
+            directionFromText = (direction != "UNKNOWN")
         )
     }
 

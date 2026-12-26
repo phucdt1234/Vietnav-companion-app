@@ -3,6 +3,7 @@ package com.yvii.vietnav.notification
 import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -18,6 +19,8 @@ import android.widget.TextView
 import com.yvii.vietnav.CompanionSettings
 import com.yvii.vietnav.SpeedProvider
 import com.yvii.vietnav.VietNavForegroundService
+import com.yvii.vietnav.state.NavHub
+import com.yvii.vietnav.state.RawNotificationSnapshot
 import com.yvii.vietnav.wazemod.WazeModRelayService
 import com.yvii.vietnav.xms.XmsWearableMessenger
 
@@ -168,8 +171,10 @@ class NavigationNotificationListener : NotificationListenerService() {
         )
 
         var parsed = initialParsed
+        var capturedRvTexts: List<String> = emptyList()
         if (parsed == null || (parsed.distance == "--" && parsed.street.isBlank())) {
             val rvTexts = extractRemoteViewTexts(this, sbn)
+            capturedRvTexts = rvTexts
             val safeExtraTexts = extractSafeExtraTexts(extras)
             val combinedFallback = (listOf(ticker) + rvTexts + safeExtraTexts)
                 .map { it.trim() }
@@ -186,6 +191,22 @@ class NavigationNotificationListener : NotificationListenerService() {
             if (retryParsed != null) {
                 parsed = retryParsed
             } else if (parsed == null) {
+                NavHub.recordRawNotification(
+                    RawNotificationSnapshot(
+                        packageName = sbn.packageName,
+                        flags = sbn.notification.flags,
+                        title = title,
+                        text = text,
+                        bigText = bigText,
+                        subText = subText,
+                        lines = lines,
+                        rvTexts = rvTexts,
+                        iconFallbackDir = "",
+                        parsedSummary = "UNPARSED",
+                        timestampMs = System.currentTimeMillis()
+                    )
+                )
+                NavHub.appendLog("GMAPS", "Unparsed ($reason): t=${title.take(24)} x=${text.take(24)} rv=${rvTexts.size}")
                 Log.d(
                     TAG,
                     "Unparsed nav notification ($reason, ${sbn.packageName}): title=$title; text=$text; big=$bigText; sub=$subText; lines=$lines; rv=$rvTexts"
@@ -199,7 +220,29 @@ class NavigationNotificationListener : NotificationListenerService() {
             }
         }
 
-        val resolved = parsed ?: return
+        var resolved = parsed ?: return
+        var iconFallbackDir = ""
+        if (!resolved.directionFromText) {
+            iconFallbackDir = classifyNotificationIcon(sbn)
+            if (iconFallbackDir != "UNKNOWN") {
+                resolved = resolved.copy(direction = iconFallbackDir)
+            }
+        }
+        NavHub.recordRawNotification(
+            RawNotificationSnapshot(
+                packageName = sbn.packageName,
+                flags = sbn.notification.flags,
+                title = title,
+                text = text,
+                bigText = bigText,
+                subText = subText,
+                lines = lines,
+                rvTexts = capturedRvTexts,
+                iconFallbackDir = iconFallbackDir,
+                parsedSummary = "${resolved.direction} | ${resolved.distance} | ${resolved.street} | ${resolved.eta}",
+                timestampMs = System.currentTimeMillis()
+            )
+        )
         gmapsActive = true
         lastGmapsNavAt = SystemClock.elapsedRealtime()
         SpeedProvider.syncSpeedSource(this)
@@ -306,6 +349,39 @@ class NavigationNotificationListener : NotificationListenerService() {
         } catch (e: RuntimeException) {
             Log.w(TAG, "Foreground bridge start blocked", e)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun classifyNotificationIcon(sbn: StatusBarNotification): String {
+        val notification = sbn.notification
+        val targetContext = try {
+            createPackageContext(sbn.packageName, Context.CONTEXT_IGNORE_SECURITY)
+        } catch (_: Throwable) {
+            this
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                notification.getLargeIcon()?.loadDrawable(targetContext)?.let { drawable ->
+                    val dir = GmapsIconClassifier.classifyDrawable(drawable)
+                    if (dir != "UNKNOWN") return dir
+                }
+            }
+            val legacyBitmap = notification.extras.getParcelable<Bitmap>(Notification.EXTRA_LARGE_ICON)
+                ?: notification.largeIcon
+            if (legacyBitmap != null && !legacyBitmap.isRecycled) {
+                val dir = GmapsIconClassifier.classifyBitmap(legacyBitmap)
+                if (dir != "UNKNOWN") return dir
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                notification.smallIcon?.loadDrawable(targetContext)?.let { drawable ->
+                    val dir = GmapsIconClassifier.classifyDrawable(drawable)
+                    if (dir != "UNKNOWN") return dir
+                }
+            }
+        } catch (t: Throwable) {
+            Log.d(TAG, "Icon classify fail: ${t.message}")
+        }
+        return "UNKNOWN"
     }
 
     private fun extractSafeExtraTexts(extras: android.os.Bundle): List<String> {
@@ -490,6 +566,10 @@ class NavigationNotificationListener : NotificationListenerService() {
 
         private fun publishStatus(status: String) {
             lastStatus = status
+            NavHub.updateGmaps(listenerConnected, isGoogleMapsActive(), status)
+            if (status.isNotBlank()) {
+                NavHub.appendLog("GMAPS", status)
+            }
             val listeners = synchronized(statusListeners) { statusListeners.toList() }
             mainHandler.post {
                 for (listener in listeners) listener(status)

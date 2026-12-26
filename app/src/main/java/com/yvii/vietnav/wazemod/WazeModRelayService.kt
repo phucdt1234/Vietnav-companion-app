@@ -15,6 +15,7 @@ import android.os.SystemClock
 import com.yvii.vietnav.CompanionSettings
 import com.yvii.vietnav.SpeedProvider
 import com.yvii.vietnav.notification.NavigationNotificationListener
+import com.yvii.vietnav.state.NavHub
 import com.yvii.vietnav.xms.XmsWearableMessenger
 
 class WazeModRelayService : Service() {
@@ -156,6 +157,7 @@ class WazeModRelayService : Service() {
         if (!navigating) {
             clearPendingNavFlush()
             wazeNavigating = false
+            NavHub.updateWaze(linkActive, false, needsConsent, lastStatus)
             if (CompanionSettings.navSource(this) == CompanionSettings.NAV_SOURCE_AUTO &&
                 NavigationNotificationListener.isGoogleMapsActive()
             ) {
@@ -193,24 +195,39 @@ class WazeModRelayService : Service() {
         wazeNavigating = true
         lastWazeNavAt = SystemClock.elapsedRealtime()
         linkActive = true
+        NavHub.updateWaze(linkActive, true, needsConsent, lastStatus)
         SpeedProvider.syncSpeedSource(this)
 
         val useWazeSpeed = CompanionSettings.effectiveSpeedSource(this) == CompanionSettings.SPEED_SOURCE_WAZE
-        val payload = WazePayload.fromSnapshot(snapshot, System.currentTimeMillis(), useWazeSpeed) ?: return
+        val profile = WazePayload.TargetProfile.resolve(
+            XmsWearableMessenger.connectedDeviceType,
+            XmsWearableMessenger.peerProtocolVersion
+        )
+        val payload = WazePayload.fromSnapshot(snapshot, System.currentTimeMillis(), useWazeSpeed, profile) ?: return
 
         val camAlert = WazePayload.firstAlert(snapshot)
         val camKey = camAlert?.type.orEmpty()
         val camDistBucket = camAlert?.let { camDistanceBucketFor(it.meters) } ?: -1
         val limit = snapshot.getInt("speed_limit", -1)
+        val thenTurn = if (profile.includeWatchFields) snapshot.getInt("then_turn", 0) else 0
+        val lanesKey = if (profile.includeWatchFields) WazePayload.encodeLanes(WazePayload.extractLanes(snapshot)).orEmpty() else ""
+        val avgZone = if (profile.includeRemAndAvg) WazePayload.extractAvgZone(snapshot) else null
+        val avgBucket = avgZone?.let { "${it.recommendedSpeedKmh}:${camDistanceBucketFor(it.remainingMeters)}" }.orEmpty()
+        val remBucket = if (profile.includeRemAndAvg) snapshot.getInt("remaining_m", -1).let { if (it >= 0) it / 100 else -1 } else -1
 
         val routeKey = snapshot.getInt("turn", 0).toString() + "/" +
             snapshot.getInt("roundabout_exit", 0) + "|" +
             snapshot.getString("next_street").orEmpty() + "|" +
             limit + "|" +
-            camKey
+            camKey + "|" +
+            thenTurn + "|" +
+            lanesKey + "|" +
+            profile.name
         val signature = routeKey + "|" +
             distanceBucket(snapshot.getInt("turn_distance_m", -1)) + "|" +
             camDistBucket + "|" +
+            avgBucket + "|" +
+            remBucket + "|" +
             snapshot.getString("eta_clock").orEmpty()
 
         val now = SystemClock.elapsedRealtime()
@@ -264,25 +281,31 @@ class WazeModRelayService : Service() {
         SpeedProvider.syncSpeedSource(this)
 
         val useWazeSpeed = CompanionSettings.effectiveSpeedSource(this) == CompanionSettings.SPEED_SOURCE_WAZE
+        val profile = WazePayload.TargetProfile.resolve(
+            XmsWearableMessenger.connectedDeviceType,
+            XmsWearableMessenger.peerProtocolVersion
+        )
         val speed = snapshot.getInt("speed", -1)
         val limit = snapshot.getInt("speed_limit", -1)
         val street = snapshot.getString("current_street").orEmpty()
         val camAlert = WazePayload.firstAlert(snapshot)
         val camKey = camAlert?.type.orEmpty()
         val camDistBucket = camAlert?.let { camDistanceBucketFor(it.meters) } ?: -1
-        val hasRoadInfo = limit > 0 || camAlert != null || street.isNotBlank() || speed >= 3
+        val avgZone = if (profile.includeRemAndAvg) WazePayload.extractAvgZone(snapshot) else null
+        val avgKey = avgZone?.let { "${it.recommendedSpeedKmh}:${camDistanceBucketFor(it.remainingMeters)}" }.orEmpty()
+        val hasRoadInfo = limit > 0 || camAlert != null || avgZone != null || street.isNotBlank() || speed >= 3
 
         if (!force && !hasRoadInfo && lastFreeRoamSentAt == 0L) {
             return
         }
 
-        val freeRoamKey = "$street|$limit|$camKey"
+        val freeRoamKey = "$street|$limit|$camKey|$avgKey|${profile.name}"
         val freeRoamSig = "$freeRoamKey|$camDistBucket"
         val now = SystemClock.elapsedRealtime()
         val camClearDue = checkCamClearDue(camAlert != null, now)
         val keyChanged = force || freeRoamKey != lastFreeRoamKey
         val sigChanged = keyChanged || freeRoamSig != lastFreeRoamSig
-        val refreshDue = hasRoadInfo && (limit > 0 || camAlert != null) && (now - lastSentAt >= ACTIVE_REFRESH_MS)
+        val refreshDue = hasRoadInfo && (limit > 0 || camAlert != null || avgZone != null) && (now - lastSentAt >= ACTIVE_REFRESH_MS)
 
         if (sigChanged || refreshDue || camClearDue) {
             val minInterval = if (keyChanged) MIN_ROUTE_INTERVAL_MS else MIN_SEND_INTERVAL_MS
@@ -299,7 +322,7 @@ class WazeModRelayService : Service() {
                     lastSpeedVal = speed
                     lastSpeedSentAt = now
                 }
-                send(WazePayload.freeRoam(snapshot, useWazeSpeed), allowLaunch = hasRoadInfo)
+                send(WazePayload.freeRoam(snapshot, useWazeSpeed, profile), allowLaunch = hasRoadInfo)
             } else {
                 pendingFreeRoamSnapshot = snapshot
                 if (pendingFreeRoamFlush == null) {
@@ -417,6 +440,8 @@ class WazeModRelayService : Service() {
     private fun publishStatus(status: String) {
         linkActive = client.isActive && !needsConsent
         lastStatus = status
+        NavHub.updateWaze(linkActive, wazeNavigating, needsConsent, status)
+        NavHub.appendLog("WAZE", status)
         SpeedProvider.syncSpeedSource(this)
         val listeners = synchronized(statusListeners) { statusListeners.toList() }
         handler.post {

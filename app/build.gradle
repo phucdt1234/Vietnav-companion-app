@@ -1,4 +1,9 @@
 apply plugin: "com.android.application"
+apply plugin: "org.jetbrains.kotlin.plugin.compose"
+
+def releaseKsPath = System.getenv("VIETNAV_KEYSTORE_PATH") ?: project.findProperty("VIETNAV_KEYSTORE_PATH")
+def releaseKsFile = releaseKsPath ? file(releaseKsPath) : null
+def useCustomKs = releaseKsFile != null && releaseKsFile.exists()
 
 android {
     namespace "com.yvii.vietnav"
@@ -8,8 +13,8 @@ android {
         applicationId "com.yvii.vietnav"
         minSdk 23
         targetSdk 35
-        versionCode 27
-        versionName "1.0.25"
+        versionCode 28
+        versionName "1.1.0"
     }
 
     signingConfigs {
@@ -20,10 +25,17 @@ android {
             keyPassword "xmswearable"
         }
         release {
-            storeFile file("../keystore/keystore.jks")
-            storePassword "xmswearable"
-            keyAlias "xmswearable"
-            keyPassword "xmswearable"
+            if (useCustomKs) {
+                storeFile releaseKsFile
+                storePassword(System.getenv("VIETNAV_KEYSTORE_PASS") ?: project.findProperty("VIETNAV_KEYSTORE_PASS") ?: "xmswearable")
+                keyAlias(System.getenv("VIETNAV_KEY_ALIAS") ?: project.findProperty("VIETNAV_KEY_ALIAS") ?: "xmswearable")
+                keyPassword(System.getenv("VIETNAV_KEY_PASS") ?: project.findProperty("VIETNAV_KEY_PASS") ?: "xmswearable")
+            } else {
+                storeFile file("../keystore/keystore.jks")
+                storePassword "xmswearable"
+                keyAlias "xmswearable"
+                keyPassword "xmswearable"
+            }
         }
     }
 
@@ -36,9 +48,30 @@ android {
             signingConfig signingConfigs.release
         }
     }
+
+    buildFeatures {
+        compose true
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
 }
 
 dependencies {
     implementation fileTree(dir: "libs", include: ["*.jar", "*.aar"])
     implementation "com.google.android.gms:play-services-location:21.3.0"
+    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0"
+
+    implementation platform("androidx.compose:compose-bom:2025.05.00")
+    implementation "androidx.compose.ui:ui"
+    implementation "androidx.compose.material3:material3"
+    implementation "androidx.compose.material:material-icons-extended"
+    implementation "androidx.compose.ui:ui-tooling-preview"
+    implementation "androidx.activity:activity-compose:1.10.1"
+    implementation "androidx.fragment:fragment:1.8.5"
+    implementation "androidx.lifecycle:lifecycle-runtime-compose:2.8.7"
+
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.json:json:20240303"
 }

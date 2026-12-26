@@ -1,0 +1,94 @@
+name: Build, Test & Draft Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle 9.8.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.8.2"
+
+      - name: Configure release keystore
+        shell: bash
+        env:
+          VIETNAV_KEYSTORE_B64: ${{ secrets.VIETNAV_KEYSTORE_B64 }}
+          VIETNAV_KEYSTORE_PASS: ${{ secrets.VIETNAV_KEYSTORE_PASS }}
+          VIETNAV_KEY_ALIAS: ${{ secrets.VIETNAV_KEY_ALIAS }}
+          VIETNAV_KEY_PASS: ${{ secrets.VIETNAV_KEY_PASS }}
+        run: |
+          if [ -n "${VIETNAV_KEYSTORE_B64}" ]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/release.jks"
+            printf '%s' "${VIETNAV_KEYSTORE_B64}" | tr -d '\r\n' | base64 --decode > "${KEYSTORE_FILE}"
+            echo "VIETNAV_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+            if [ -n "${VIETNAV_KEYSTORE_PASS}" ]; then
+              echo "VIETNAV_KEYSTORE_PASS=${VIETNAV_KEYSTORE_PASS}" >> "${GITHUB_ENV}"
+            fi
+            if [ -n "${VIETNAV_KEY_ALIAS}" ]; then
+              echo "VIETNAV_KEY_ALIAS=${VIETNAV_KEY_ALIAS}" >> "${GITHUB_ENV}"
+            fi
+            if [ -n "${VIETNAV_KEY_PASS}" ]; then
+              echo "VIETNAV_KEY_PASS=${VIETNAV_KEY_PASS}" >> "${GITHUB_ENV}"
+            fi
+            echo "Configured custom release keystore from VIETNAV_KEYSTORE_B64 secret."
+          else
+            echo "VIETNAV_KEYSTORE_B64 not set; using repository keystore/keystore.jks."
+          fi
+
+      - name: Run unit tests and assemble APKs
+        run: gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --console=plain
+
+      - name: Stage release APK
+        shell: bash
+        run: |
+          mkdir -p dist
+          SAFE_REF="${GITHUB_REF_NAME//\//-}"
+          cp app/build/outputs/apk/release/app-release.apk "dist/VietNav-Companion-${SAFE_REF}.apk"
+          ls -lh dist/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vietnav-companion-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Create draft GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "Release ${GITHUB_REF_NAME} already exists; skipping."
+            exit 0
+          fi
+          RELEASE_FLAGS=(--draft --title "${GITHUB_REF_NAME}" --notes "")
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            RELEASE_FLAGS+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" "${RELEASE_FLAGS[@]}" dist/*.apk

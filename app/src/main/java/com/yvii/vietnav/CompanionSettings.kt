@@ -2,6 +2,7 @@ package com.yvii.vietnav
 
 import android.content.Context
 import com.yvii.vietnav.notification.NavigationNotificationListener
+import com.yvii.vietnav.state.NavHub
 import com.yvii.vietnav.wazemod.WazeModRelayService
 
 object CompanionSettings {
@@ -11,11 +12,14 @@ object CompanionSettings {
     private const val KEY_SPEED_PROVIDER = "speed_provider"
     private const val KEY_NAV_SOURCE = "nav_source"
     private const val KEY_WAZE_SOURCE = "waze_source_enabled"
+    private const val KEY_SELECTED_NODE_ID = "selected_node_id"
     private const val KEY_SPEEDO = "speedo_enabled"
     private const val KEY_SPEEDO_STYLE = "speedo_style"
     private const val KEY_SHOW_LIMIT = "show_limit"
     private const val KEY_CAM_LAYOUT = "cam_layout"
     private const val KEY_CAM_ALERT = "cam_alert"
+    private const val KEY_CAM_VIB = "cam_vib_enabled"
+    private const val KEY_OVER_VIB = "over_vib_enabled"
     private const val KEY_LANG = "lang"
     const val NAV_SOURCE_AUTO = "auto"
     const val NAV_SOURCE_WAZE = "waze"
@@ -69,7 +73,24 @@ object CompanionSettings {
             .putString(KEY_NAV_SOURCE, next)
             .putBoolean(KEY_WAZE_SOURCE, next != NAV_SOURCE_GMAPS)
             .apply()
+        NavHub.notifySettingsChanged()
         return next
+    }
+
+    fun selectedNodeId(context: Context): String {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_SELECTED_NODE_ID, "")
+            .orEmpty()
+    }
+
+    fun setSelectedNodeId(context: Context, nodeId: String): String {
+        val clean = nodeId.trim()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SELECTED_NODE_ID, clean)
+            .apply()
+        NavHub.notifySettingsChanged()
+        return clean
     }
 
     fun wazeSourceEnabled(context: Context): Boolean {
@@ -254,6 +275,33 @@ object CompanionSettings {
             .edit()
             .putBoolean(KEY_CAM_ALERT, enabled)
             .apply()
+        NavHub.notifySettingsChanged()
+    }
+
+    fun camVibEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CAM_VIB, true)
+    }
+
+    fun setCamVibEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_CAM_VIB, enabled)
+            .apply()
+        NavHub.notifySettingsChanged()
+    }
+
+    fun overspeedVibEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_OVER_VIB, true)
+    }
+
+    fun setOverspeedVibEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_OVER_VIB, enabled)
+            .apply()
+        NavHub.notifySettingsChanged()
     }
 
     fun lang(context: Context): String {
@@ -282,11 +330,14 @@ object CompanionSettings {
         if (cfg.has("showLimit")) setShowLimit(context, cfg.optBoolean("showLimit", true))
         if (cfg.has("camLayout")) setCamLayout(context, cfg.optString("camLayout"))
         if (cfg.has("camAlert")) setCamAlert(context, cfg.optBoolean("camAlert", true))
+        if (cfg.has("camVib")) setCamVibEnabled(context, cfg.optBoolean("camVib", true))
+        if (cfg.has("overVib")) setOverspeedVibEnabled(context, cfg.optBoolean("overVib", true))
         if (cfg.has("lang")) setLang(context, cfg.optString("lang"))
         if (cfg.has("vibrationIntensity")) setVibrationIntensity(context, cfg.optString("vibrationIntensity"))
         if (cfg.has("vibrationPattern")) setVibrationPattern(context, cfg.optString("vibrationPattern"))
         if (cfg.has("autoExitMinutes")) setAutoExitMinutes(context, cfg.optInt("autoExitMinutes", 10))
         if (cfg.has("speedMode")) setSpeedMode(context, cfg.optString("speedMode"))
+        NavHub.notifySettingsChanged()
     }
 
     fun configJson(context: Context): org.json.JSONObject {
@@ -301,6 +352,8 @@ object CompanionSettings {
         cfg.put("showLimit", showLimit(context))
         cfg.put("camLayout", camLayout(context))
         cfg.put("camAlert", camAlert(context))
+        cfg.put("camVib", camVibEnabled(context))
+        cfg.put("overVib", overspeedVibEnabled(context))
         cfg.put("lang", lang(context))
         cfg.put("vibrationIntensity", vibrationIntensity(context))
         cfg.put("vibrationPattern", vibrationPattern(context))
@@ -317,6 +370,7 @@ object CompanionSettings {
     fun setVibrationIntensity(context: Context, value: String): String {
         val next = if (listOf("strong", "medium", "light").contains(value)) value else "medium"
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_VIB_INTENSITY, next).apply()
+        NavHub.notifySettingsChanged()
         return next
     }
 

@@ -16,6 +16,8 @@ import com.xiaomi.xms.wearable.node.NodeApi
 import com.xiaomi.xms.wearable.service.ServiceApi
 import com.yvii.vietnav.CompanionSettings
 import com.yvii.vietnav.NavSourceController
+import com.yvii.vietnav.state.NavHub
+import com.yvii.vietnav.state.WearableNodeInfo
 import java.lang.ref.WeakReference
 import java.nio.charset.StandardCharsets
 
@@ -49,6 +51,7 @@ class XmsWearableMessenger(
             nextConnectAllowedAt = 0L
             consecutiveSendFailures = 0
         }
+        NavHub.updateConnection(connected = false, message = "Scanning wearables...")
         report("Xiaomi apps: ${installedXiaomiApps()}")
         connectNode(
             bypassBackoff = true,
@@ -62,6 +65,19 @@ class XmsWearableMessenger(
                 report(error)
             }
         )
+    }
+
+    fun selectNode(nodeId: String) {
+        CompanionSettings.setSelectedNodeId(appContext, nodeId)
+        synchronized(stateLock) {
+            sharedNode = null
+            registeredNodeId = null
+            handshaked = false
+            lastHandshakeAt = 0L
+            lastHandshakeSentAt = 0L
+            peerProtocolVersion = 3
+        }
+        refreshNodes()
     }
 
     fun ensureConnectedIfNeeded() {
@@ -202,6 +218,7 @@ class XmsWearableMessenger(
 
     fun sendNavigation(payload: String, allowLaunch: Boolean = true) {
         val safe = safePayload(payload)
+        NavHub.recordOutgoingPayload(safe)
         synchronized(stateLock) {
             pendingNavPayload = safe
             pendingNavRetried = false
@@ -284,7 +301,12 @@ class XmsWearableMessenger(
     }
 
     private fun safePayload(payload: String): String {
-        if (payload.toByteArray(StandardCharsets.UTF_8).size <= MAX_PAYLOAD_BYTES) {
+        val maxBytes = if (connectedDeviceType == NavHub.DEVICE_WATCHS4 && peerProtocolVersion >= 4) {
+            MAX_PAYLOAD_BYTES_WATCHS4
+        } else {
+            MAX_PAYLOAD_BYTES_BAND10
+        }
+        if (payload.toByteArray(StandardCharsets.UTF_8).size <= maxBytes) {
             return payload
         }
         val trimmed = payload.trim()
@@ -292,7 +314,7 @@ class XmsWearableMessenger(
             try {
                 val obj = org.json.JSONObject(trimmed)
                 var street = obj.optString("street", "")
-                while (street.isNotEmpty() && obj.toString().toByteArray(StandardCharsets.UTF_8).size > MAX_PAYLOAD_BYTES) {
+                while (street.isNotEmpty() && obj.toString().toByteArray(StandardCharsets.UTF_8).size > maxBytes) {
                     street = if (street.length > 2) street.dropLast(2) else ""
                     if (street.isEmpty()) {
                         obj.remove("street")
@@ -300,8 +322,12 @@ class XmsWearableMessenger(
                         obj.put("street", street)
                     }
                 }
+                for (optionalKey in listOf("lanes", "then", "avg", "rem")) {
+                    if (obj.toString().toByteArray(StandardCharsets.UTF_8).size <= maxBytes) break
+                    obj.remove(optionalKey)
+                }
                 val compact = obj.toString()
-                if (compact.toByteArray(StandardCharsets.UTF_8).size <= MAX_PAYLOAD_BYTES) {
+                if (compact.toByteArray(StandardCharsets.UTF_8).size <= maxBytes) {
                     return compact
                 }
             } catch (_: org.json.JSONException) {
@@ -355,7 +381,14 @@ class XmsWearableMessenger(
     private fun connectNodeAfterService(serviceLevel: Int, attemptsLeft: Int) {
         nodeApi.connectedNodes
             .addOnSuccessListener { nodes ->
-                val node = nodes.firstOrNull()
+                val savedId = CompanionSettings.selectedNodeId(appContext)
+                val nodeInfos = nodes.map { WearableNodeInfo(it.id, it.name.orEmpty(), inferDeviceTypeFromName(it.name)) }
+                NavHub.updateNodes(nodeInfos, savedId)
+                val node = if (savedId.isNotBlank()) {
+                    nodes.firstOrNull { it.id == savedId } ?: nodes.firstOrNull()
+                } else {
+                    nodes.firstOrNull()
+                }
                 if (node == null) {
                     if (attemptsLeft > 1) {
                         report("No node yet. XMS service=$serviceLevel, retry ${NODE_RETRY_COUNT - attemptsLeft + 1}/$NODE_RETRY_COUNT...")
@@ -364,18 +397,28 @@ class XmsWearableMessenger(
                         }, NODE_RETRY_DELAY_MS)
                         return@addOnSuccessListener
                     }
-                    finishConnectFailure("No node. XMS service=$serviceLevel OK, but Mi Fitness returned 0 devices. Open Mi Fitness > Device, sync Band 9/10, keep it foreground until sync finishes, then return here.")
+                    NavHub.updateConnection(connected = false, message = "No wearable node found (XMS=$serviceLevel)")
+                    finishConnectFailure("No node. XMS service=$serviceLevel OK, but Mi Fitness returned 0 devices. Open Mi Fitness > Device, sync Band/Watch, keep it foreground until sync finishes, then return here.")
                     return@addOnSuccessListener
                 }
+                val inferredType = inferDeviceTypeFromName(node.name)
                 val waiters: List<Pair<(Node) -> Unit, (String) -> Unit>>
                 synchronized(stateLock) {
                     sharedNode = node
+                    connectedDeviceType = inferredType
                     connecting = false
                     nextConnectAllowedAt = 0L
                     consecutiveSendFailures = 0
                     waiters = connectWaiters.toList()
                     connectWaiters.clear()
                 }
+                NavHub.updateConnection(
+                    connected = true,
+                    message = "Connected: ${node.name} / ${node.id}",
+                    nodeId = node.id,
+                    nodeName = node.name.orEmpty(),
+                    deviceType = inferredType
+                )
                 registerIncoming(node)
                 for (waiter in waiters) {
                     waiter.first(node)
@@ -672,6 +715,31 @@ class XmsWearableMessenger(
 
     private fun report(message: String) {
         status(message)
+        NavHub.appendLog("XMS", message)
+        val lower = message.lowercase()
+        when {
+            lower.startsWith("connected:") ||
+                lower.startsWith("handshake ok") ||
+                lower.startsWith("launch ok") ||
+                lower.startsWith("sent:") ||
+                lower.startsWith("config ok") -> {
+                val n = synchronized(stateLock) { sharedNode }
+                NavHub.updateConnection(
+                    connected = true,
+                    message = message,
+                    nodeId = n?.id,
+                    nodeName = n?.name,
+                    deviceType = connectedDeviceType
+                )
+            }
+            lower.startsWith("no node") ||
+                lower.startsWith("xms service unavailable") ||
+                lower.startsWith("get nodes failed") ||
+                lower.startsWith("send failed:") -> {
+                val stillConnected = synchronized(stateLock) { sharedNode != null }
+                NavHub.updateConnection(connected = stillConnected, message = message)
+            }
+        }
         Log.d(TAG, message)
     }
 
@@ -679,14 +747,35 @@ class XmsWearableMessenger(
         val text = String(message, StandardCharsets.UTF_8)
         Log.d(TAG, "RX from $nodeId: $text")
         if (text.contains("\"tag\":\"$HANDSHAKE_TAG\"") || text.contains("\"tag\": \"$HANDSHAKE_TAG\"")) {
+            var count = 0
+            var parsedVer = 3
+            var parsedDev = ""
+            try {
+                val jsonText = Regex("\\{.*\\}").find(text)?.value
+                if (!jsonText.isNullOrBlank()) {
+                    val obj = org.json.JSONObject(jsonText)
+                    count = obj.optInt("count", 0)
+                    parsedVer = obj.optInt("version", obj.optInt("ver", 3))
+                    parsedDev = obj.optString("dev", "")
+                }
+            } catch (_: org.json.JSONException) {
+                count = Regex("\"count\"\\s*:\\s*(\\d+)").find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                parsedVer = Regex("\"version\"\\s*:\\s*(\\d+)").find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 3
+            }
+            val resolvedDevice = when (parsedDev) {
+                NavHub.DEVICE_WATCHS4, NavHub.DEVICE_BAND10 -> parsedDev
+                else -> synchronized(stateLock) { connectedDeviceType }
+            }
             synchronized(stateLock) {
                 handshaked = true
                 handshakeSeq++
+                peerProtocolVersion = parsedVer
+                connectedDeviceType = resolvedDevice
                 lastHandshakeAt = System.currentTimeMillis()
                 lastHandshakeSentAt = SystemClock.elapsedRealtime()
             }
-            report("Handshake OK: $nodeId")
-            val count = Regex("\"count\"\\s*:\\s*(\\d+)").find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            NavHub.updateHandshake(resolvedDevice, parsedVer)
+            report("Handshake OK ($resolvedDevice v$parsedVer): $nodeId")
             if (count == 0) {
                 enqueueHandshake("{\"tag\":\"$HANDSHAKE_TAG\",\"count\":1,\"version\":$PHONE_VERSION_CODE}")
             }
@@ -723,13 +812,14 @@ class XmsWearableMessenger(
         private const val HANDSHAKE_TAG = "__hs__"
         private const val CONFIG_TAG = "__cfg__"
         private const val SPEED_TAG = "__speed__"
-        private const val PHONE_VERSION_CODE = 3
+        private const val PHONE_VERSION_CODE = 4
         private const val HANDSHAKE_TTL_MS = 120_000L
         private const val HANDSHAKE_RETRY_COOLDOWN_MS = 15_000L
         private const val LAUNCH_TTL_MS = 60_000L
         private const val MIN_TX_GAP_MS = 220L
         private const val IN_FLIGHT_TIMEOUT_MS = 2_500L
-        private const val MAX_PAYLOAD_BYTES = 240
+        private const val MAX_PAYLOAD_BYTES_BAND10 = 220
+        private const val MAX_PAYLOAD_BYTES_WATCHS4 = 320
         private const val NODE_RETRY_COUNT = 4
         private const val NODE_RETRY_DELAY_MS = 1_000L
         private const val CONNECT_BACKOFF_MS = 2_500L
@@ -768,6 +858,19 @@ class XmsWearableMessenger(
             private set
         @Volatile var handshakeSeq = 0L
             private set
+        @Volatile var connectedDeviceType: String = NavHub.DEVICE_BAND10
+            private set
+        @Volatile var peerProtocolVersion: Int = 3
+            private set
+
+        fun inferDeviceTypeFromName(name: String?): String {
+            val lower = name.orEmpty().lowercase()
+            return if (lower.contains("watch") && !lower.contains("band")) {
+                NavHub.DEVICE_WATCHS4
+            } else {
+                NavHub.DEVICE_BAND10
+            }
+        }
         @Volatile private var sendInFlight = false
         @Volatile private var inFlightStartedAt = 0L
         @Volatile private var inFlightToken = 0L
